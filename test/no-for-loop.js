@@ -41,6 +41,12 @@ test({
 			}
 		`,
 		outdent`
+			for (let i = 0, j = arr.length; i < arr.length; i++) {
+				const el = arr[i];
+				console.log(i, el);
+			}
+		`,
+		outdent`
 			for (let {i} = 0; i < arr.length; i++) {
 				const el = arr[i];
 				console.log(i, el);
@@ -215,6 +221,35 @@ test({
 			for (const [i, el] of arr.entries()) {
 				console.log(i, el);
 			}
+		`),
+
+		testCase(outdent`
+			for (let i = 0, j = arr.length; i < j; i++) {
+				const el = arr[i];
+				console.log(i, el);
+			}
+		`, outdent`
+			for (const [i, el] of arr.entries()) {
+				console.log(i, el);
+			}
+		`),
+
+		testCase(outdent`
+			for (let length = arr.length, index = 0; length > index; index += 1) {
+				console.log(arr[index]);
+			}
+		`, outdent`
+			for (const element of arr) {
+				console.log(element);
+			}
+		`),
+
+		// Length variable is used outside of the loop, fixer should not apply
+		testCase(outdent`
+			for (var i = 0, length = arr.length; i < length; i++) {
+				console.log(arr[i]);
+			}
+			console.log(length);
 		`),
 
 		testCase(outdent`

@@ -90,31 +90,44 @@ const isArrayType = (node, scope, visitedTypeReferenceNames = new Set()) => {
 	}
 };
 
-const getIndexIdentifierName = forStatement => {
-	const {init: variableDeclaration} = forStatement;
+const getVariableDeclarator = (forStatement, identifierName) =>
+	forStatement.init?.type === 'VariableDeclaration'
+	&& forStatement.init.declarations.find(declarator =>
+		isIdentifierWithName(declarator.id, identifierName),
+	);
 
+const getArrayIdentifierFromLength = (node, forStatement, visitedIdentifiers = new Set()) => {
 	if (
-		!variableDeclaration
-		|| variableDeclaration.type !== 'VariableDeclaration'
+		node?.type === 'MemberExpression'
+		&& node.object.type === 'Identifier'
+		&& node.property.type === 'Identifier'
+		&& node.property.name === 'length'
 	) {
+		return {arrayIdentifier: node.object};
+	}
+
+	if (node?.type !== 'Identifier') {
 		return;
 	}
 
-	if (variableDeclaration.declarations.length !== 1) {
+	if (visitedIdentifiers.has(node.name)) {
 		return;
 	}
 
-	const [variableDeclarator] = variableDeclaration.declarations;
+	visitedIdentifiers.add(node.name);
 
-	if (!isLiteralZero(variableDeclarator.init)) {
+	const variableDeclarator = getVariableDeclarator(forStatement, node.name);
+
+	if (!variableDeclarator) {
 		return;
 	}
 
-	if (variableDeclarator.id.type !== 'Identifier') {
-		return;
-	}
+	const loopInfo = getArrayIdentifierFromLength(variableDeclarator.init, forStatement, visitedIdentifiers);
 
-	return variableDeclarator.id.name;
+	return loopInfo && {
+		arrayIdentifier: loopInfo.arrayIdentifier,
+		lengthIdentifierName: node.name,
+	};
 };
 
 const getStrictComparisonOperands = binaryExpression => {
@@ -133,7 +146,33 @@ const getStrictComparisonOperands = binaryExpression => {
 	}
 };
 
-const getArrayIdentifierFromBinaryExpression = (binaryExpression, indexIdentifierName) => {
+const getIndexIdentifierName = forStatement => {
+	const {init: variableDeclaration, test} = forStatement;
+
+	if (
+		!variableDeclaration
+		|| variableDeclaration.type !== 'VariableDeclaration'
+		|| test?.type !== 'BinaryExpression'
+	) {
+		return;
+	}
+
+	const operands = getStrictComparisonOperands(test);
+
+	if (!operands || operands.lesser.type !== 'Identifier') {
+		return;
+	}
+
+	const variableDeclarator = getVariableDeclarator(forStatement, operands.lesser.name);
+
+	if (!variableDeclarator || !isLiteralZero(variableDeclarator.init)) {
+		return;
+	}
+
+	return variableDeclarator.id.name;
+};
+
+const getArrayIdentifierFromBinaryExpression = (binaryExpression, indexIdentifierName, forStatement) => {
 	const operands = getStrictComparisonOperands(binaryExpression);
 
 	if (!operands) {
@@ -146,32 +185,27 @@ const getArrayIdentifierFromBinaryExpression = (binaryExpression, indexIdentifie
 		return;
 	}
 
-	if (greater.type !== 'MemberExpression') {
-		return;
-	}
+	const loopInfo = getArrayIdentifierFromLength(greater, forStatement);
 
 	if (
-		greater.object.type !== 'Identifier'
-		|| greater.property.type !== 'Identifier'
+		forStatement.init.type === 'VariableDeclaration'
+		&& forStatement.init.declarations.length > 1
+		&& !loopInfo?.lengthIdentifierName
 	) {
 		return;
 	}
 
-	if (greater.property.name !== 'length') {
-		return;
-	}
-
-	return greater.object;
+	return loopInfo;
 };
 
-const getArrayIdentifier = (forStatement, indexIdentifierName) => {
+const getLoopInfo = (forStatement, indexIdentifierName) => {
 	const {test} = forStatement;
 
 	if (!test || test.type !== 'BinaryExpression') {
 		return;
 	}
 
-	return getArrayIdentifierFromBinaryExpression(test, indexIdentifierName);
+	return getArrayIdentifierFromBinaryExpression(test, indexIdentifierName, forStatement);
 };
 
 const isLiteralOnePlusIdentifierWithName = (node, identifierName) => {
@@ -330,40 +364,60 @@ const someVariablesLeakOutOfTheLoop = (forStatement, variables, forScope) =>
 const getReferencesInChildScopes = (scope, name) =>
 	getReferences(scope).filter(reference => reference.identifier.name === name);
 
+const getForLoopContext = (node, sourceCode) => {
+	const indexIdentifierName = getIndexIdentifierName(node);
+
+	if (!indexIdentifierName) {
+		return;
+	}
+
+	const loopInfo = getLoopInfo(node, indexIdentifierName);
+	if (!loopInfo) {
+		return;
+	}
+
+	const {arrayIdentifier, lengthIdentifierName} = loopInfo;
+	if (!arrayIdentifier) {
+		return;
+	}
+
+	const arrayIdentifierName = arrayIdentifier.name;
+
+	const scope = sourceCode.getScope(node);
+	const staticResult = getStaticValue(arrayIdentifier, scope);
+	if (staticResult && !Array.isArray(staticResult.value)) {
+		// Bail out if we can tell that the array variable has a non-array value (i.e. we're looping through the characters of a string constant).
+		return;
+	}
+
+	if (!checkUpdateExpression(node, indexIdentifierName)) {
+		return;
+	}
+
+	if (!node.body || node.body.type !== 'BlockStatement') {
+		return;
+	}
+
+	return {
+		arrayIdentifierName,
+		indexIdentifierName,
+		lengthIdentifierName,
+		scope,
+	};
+};
+
 /** @param {import('eslint').Rule.RuleContext} context */
 const create = context => {
 	const {sourceCode} = context;
 	const {scopeManager} = sourceCode;
 
 	context.on('ForStatement', node => {
-		const indexIdentifierName = getIndexIdentifierName(node);
-
-		if (!indexIdentifierName) {
+		const loopContext = getForLoopContext(node, sourceCode);
+		if (!loopContext) {
 			return;
 		}
 
-		const arrayIdentifier = getArrayIdentifier(node, indexIdentifierName);
-		if (!arrayIdentifier) {
-			return;
-		}
-
-		const arrayIdentifierName = arrayIdentifier.name;
-
-		const scope = sourceCode.getScope(node);
-		const staticResult = getStaticValue(arrayIdentifier, scope);
-		if (staticResult && !Array.isArray(staticResult.value)) {
-			// Bail out if we can tell that the array variable has a non-array value (i.e. we're looping through the characters of a string constant).
-			return;
-		}
-
-		if (!checkUpdateExpression(node, indexIdentifierName)) {
-			return;
-		}
-
-		if (!node.body || node.body.type !== 'BlockStatement') {
-			return;
-		}
-
+		const {arrayIdentifierName, indexIdentifierName, lengthIdentifierName, scope} = loopContext;
 		const forScope = scopeManager.acquire(node);
 		const bodyScope = scopeManager.acquire(node.body);
 
@@ -418,7 +472,9 @@ const create = context => {
 				return typeAnnotation && !isArrayType(typeAnnotation, scope);
 			});
 
-		const shouldFix = !someVariablesLeakOutOfTheLoop(node, [indexVariable, elementVariable].filter(Boolean), forScope)
+		const lengthVariable = lengthIdentifierName && resolveIdentifierName(lengthIdentifierName, bodyScope);
+
+		const shouldFix = !someVariablesLeakOutOfTheLoop(node, [indexVariable, elementVariable, lengthVariable].filter(Boolean), forScope)
 			&& !elementNode?.id.typeAnnotation
 			&& !(hasNonArrayTypeAnnotation && shouldGenerateIndex);
 
